@@ -1,8 +1,8 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
-    FrameRect, GetDC, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
-    HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    FrameRect, GetDC, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, COLORONCOLOR,
+    HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 
 pub struct ScreenCapturer {
@@ -73,21 +73,34 @@ impl ScreenCapturer {
             }
 
             if self.ensure_buffer(screen_dc, dst_w, dst_h) {
-                let _ = SetStretchBltMode(self.mem_dc, HALFTONE);
-                let _ = SetBrushOrgEx(self.mem_dc, 0, 0, None);
-                let _ = StretchBlt(
-                    self.mem_dc,
-                    0,
-                    0,
-                    dst_w,
-                    dst_h,
-                    screen_dc,
-                    src_rect.left,
-                    src_rect.top,
-                    src_w,
-                    src_h,
-                    SRCCOPY,
-                );
+                if src_w == dst_w && src_h == dst_h {
+                    let _ = BitBlt(
+                        self.mem_dc,
+                        0,
+                        0,
+                        dst_w,
+                        dst_h,
+                        screen_dc,
+                        src_rect.left,
+                        src_rect.top,
+                        SRCCOPY,
+                    );
+                } else {
+                    let _ = SetStretchBltMode(self.mem_dc, COLORONCOLOR);
+                    let _ = StretchBlt(
+                        self.mem_dc,
+                        0,
+                        0,
+                        dst_w,
+                        dst_h,
+                        screen_dc,
+                        src_rect.left,
+                        src_rect.top,
+                        src_w,
+                        src_h,
+                        SRCCOPY,
+                    );
+                }
             }
 
             ReleaseDC(HWND::default(), screen_dc);
@@ -95,7 +108,7 @@ impl ScreenCapturer {
     }
 
     pub fn paint(&self, target_dc: HDC, dst_w: i32, dst_h: i32, alt_held: bool) {
-        if self.mem_dc.0.is_null() || self.bitmap.0.is_null() {
+        if self.mem_dc.0.is_null() || self.bitmap.0.is_null() || self.buf_w <= 0 || self.buf_h <= 0 {
             return;
         }
         unsafe {
@@ -103,8 +116,8 @@ impl ScreenCapturer {
                 target_dc,
                 0,
                 0,
-                dst_w,
-                dst_h,
+                dst_w.min(self.buf_w),
+                dst_h.min(self.buf_h),
                 self.mem_dc,
                 0,
                 0,

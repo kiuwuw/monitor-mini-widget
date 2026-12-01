@@ -14,7 +14,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, VK_MENU,
+    GetAsyncKeyState, ReleaseCapture, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -22,22 +22,23 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongW, GetWindowRect, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
+    GetWindowLongW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage,
+    RegisterClassW,
     SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongW,
-    SetWindowPos, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWL_EXSTYLE, HICON, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR, LWA_ALPHA, MF_CHECKED, MF_POPUP,
+    SetWindowPos, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT, GWL_EXSTYLE, HICON,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR, LWA_ALPHA, MF_CHECKED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONUP, WM_SIZING, WM_TIMER, WM_USER, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT,
-    WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONUP, WM_SIZING, WM_TIMER, WM_USER, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 const TIMER_CAPTURE: usize = 1;
 const TIMER_ALT_CHECK: usize = 2;
-const CAPTURE_INTERVAL_ACTIVE_MS: u32 = 66; // ~15 FPS when cursor is on target monitor
+const CAPTURE_INTERVAL_ACTIVE_MS: u32 = 66; // ~15 FPS: smooth preview without mouse/DWM lag
 const CAPTURE_INTERVAL_IDLE_MS: u32 = 1000; // 1 FPS when cursor is elsewhere
 const ALT_CHECK_INTERVAL_MS: u32 = 40;
 
@@ -65,6 +66,7 @@ struct AppState {
     alt_held: bool,
     paused: bool,
     cursor_on_target: bool,
+    fullscreen_saved_rect: Option<RECT>,
 }
 
 impl AppState {
@@ -79,6 +81,7 @@ impl AppState {
             alt_held: false,
             paused: false,
             cursor_on_target: false,
+            fullscreen_saved_rect: None,
         }
     }
 
@@ -147,6 +150,74 @@ fn apply_aspect_ratio_to_window(hwnd: HWND, aspect: f64) {
                 h.max(90),
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
+        }
+    }
+}
+
+fn toggle_fullscreen_preview(hwnd: HWND) {
+    let mut action: Option<(RECT, u8, bool)> = None;
+    STATE.with(|s| {
+        if let Some(state) = s.borrow_mut().as_mut() {
+            if let Some(saved) = state.fullscreen_saved_rect.take() {
+                action = Some((saved, state.opacity, false));
+            } else {
+                let mut cur = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(hwnd, &mut cur);
+                }
+                let host = state
+                    .monitors
+                    .iter()
+                    .find(|m| m.is_primary)
+                    .or_else(|| state.monitors.first())
+                    .map(|m| m.rect)
+                    .unwrap_or(RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    });
+                state.fullscreen_saved_rect = Some(cur);
+                action = Some((host, 255, true));
+            }
+        }
+    });
+
+    if let Some((r, opacity, entering_fs)) = action {
+        if entering_fs {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_CAPTURE);
+            }
+        }
+        let h = if entering_fs {
+            (r.bottom - r.top - 1).max(100)
+        } else {
+            r.bottom - r.top
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                r.left,
+                r.top,
+                r.right - r.left,
+                h,
+                SWP_NOACTIVATE,
+            );
+        }
+        set_window_opacity(hwnd, opacity);
+        if entering_fs {
+            // Allow double-click anywhere (with or without Alt) to close/shrink back to mini
+            set_click_through(hwnd, false);
+            // Take ONE pre-scaled static snapshot after resizing so WM_PAINT is pure 1:1 BitBlt
+            capture_frame_inner(hwnd, true);
+        } else {
+            let is_alt = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) < 0 };
+            set_click_through(hwnd, !is_alt);
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_CAPTURE, CAPTURE_INTERVAL_ACTIVE_MS, None);
+            }
+            capture_frame(hwnd);
         }
     }
 }
@@ -335,6 +406,10 @@ fn update_opacity(hwnd: HWND, value: u8) {
 }
 
 fn capture_frame(hwnd: HWND) {
+    capture_frame_inner(hwnd, false);
+}
+
+fn capture_frame_inner(hwnd: HWND, force: bool) {
     unsafe {
         let mut should_paint = false;
         let mut client = RECT::default();
@@ -344,7 +419,7 @@ fn capture_frame(hwnd: HWND) {
 
         STATE.with(|s| {
             if let Some(state) = s.borrow_mut().as_mut() {
-                if !state.paused {
+                if force || (!state.paused && state.fullscreen_saved_rect.is_none()) {
                     if let Some(mon) = state.current_monitor().cloned() {
                         state.capturer.capture(mon.rect, dst_w, dst_h);
                         should_paint = true;
@@ -420,7 +495,8 @@ unsafe extern "system" fn wnd_proc(
                             let on_target = state
                                 .current_monitor()
                                 .map(|m| is_cursor_on_rect(m.rect))
-                                .unwrap_or(false);
+                                .unwrap_or(false)
+                                || state.fullscreen_saved_rect.is_some();
                             if state.cursor_on_target != on_target {
                                 state.cursor_on_target = on_target;
                                 rate_changed_to = Some(on_target);
@@ -429,18 +505,34 @@ unsafe extern "system" fn wnd_proc(
                     });
 
                     if alt_changed {
-                        set_click_through(hwnd, !is_alt);
+                        let is_fs = STATE.with(|s| {
+                            s.borrow()
+                                .as_ref()
+                                .map(|st| st.fullscreen_saved_rect.is_some())
+                                .unwrap_or(false)
+                        });
+                        if !is_fs {
+                            set_click_through(hwnd, !is_alt);
+                        }
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     if let Some(active) = rate_changed_to {
-                        let interval = if active {
-                            CAPTURE_INTERVAL_ACTIVE_MS
-                        } else {
-                            CAPTURE_INTERVAL_IDLE_MS
-                        };
-                        SetTimer(hwnd, TIMER_CAPTURE, interval, None);
-                        if active {
-                            capture_frame(hwnd);
+                        let is_fs = STATE.with(|s| {
+                            s.borrow()
+                                .as_ref()
+                                .map(|st| st.fullscreen_saved_rect.is_some())
+                                .unwrap_or(false)
+                        });
+                        if !is_fs {
+                            let interval = if active {
+                                CAPTURE_INTERVAL_ACTIVE_MS
+                            } else {
+                                CAPTURE_INTERVAL_IDLE_MS
+                            };
+                            SetTimer(hwnd, TIMER_CAPTURE, interval, None);
+                            if active {
+                                capture_frame(hwnd);
+                            }
                         }
                     }
                 }
@@ -467,6 +559,15 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_NCHITTEST => {
+            let is_fs = STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|st| st.fullscreen_saved_rect.is_some())
+                    .unwrap_or(false)
+            });
+            if is_fs {
+                return LRESULT(HTCLIENT as isize);
+            }
             let mut win_rect = RECT::default();
             if GetWindowRect(hwnd, &mut win_rect).is_ok() {
                 let x = get_x_lparam(lparam);
@@ -492,9 +593,21 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(HTCLIENT as isize)
         }
+        WM_LBUTTONDBLCLK => {
+            toggle_fullscreen_preview(hwnd);
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
-            let _ = ReleaseCapture();
-            SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), lparam);
+            let is_fs = STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|st| st.fullscreen_saved_rect.is_some())
+                    .unwrap_or(false)
+            });
+            if !is_fs {
+                let _ = ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), lparam);
+            }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -503,17 +616,112 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-            let mut new_opacity = None;
-            STATE.with(|s| {
-                if let Some(state) = s.borrow_mut().as_mut() {
-                    let step: i16 = if delta > 0 { 13 } else { -13 };
-                    let next = (state.opacity as i16 + step).clamp(50, 255) as u8;
-                    state.opacity = next;
-                    new_opacity = Some(next);
-                }
+            let shift_held = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+
+            let (is_fs, aspect) = STATE.with(|s| {
+                let borrow = s.borrow();
+                let fs = borrow
+                    .as_ref()
+                    .map(|st| st.fullscreen_saved_rect.is_some())
+                    .unwrap_or(false);
+                let asp = borrow
+                    .as_ref()
+                    .and_then(|st| st.current_monitor().map(|m| m.aspect_ratio()))
+                    .unwrap_or(16.0 / 9.0);
+                (fs, asp)
             });
-            if let Some(val) = new_opacity {
-                set_window_opacity(hwnd, val);
+
+            if is_fs {
+                return LRESULT(0);
+            }
+
+            if shift_held {
+                let mut cur = RECT::default();
+                if GetWindowRect(hwnd, &mut cur).is_ok() {
+                    let cur_w = cur.right - cur.left;
+                    let cur_h = cur.bottom - cur.top;
+                    let step = ((cur_w as f64 * 0.12).round() as i32).max(24);
+                    let new_w = if delta > 0 {
+                        (cur_w + step).min(1400)
+                    } else {
+                        (cur_w - step).max(MIN_WIDTH)
+                    };
+                    let new_h = ((new_w as f64) / aspect).round().max(90.0) as i32;
+
+                    let cx = (cur.left + cur.right) / 2;
+                    let cy = (cur.top + cur.bottom) / 2;
+                    let mon_rect = STATE.with(|s| {
+                        let borrow = s.borrow();
+                        borrow
+                            .as_ref()
+                            .and_then(|st| {
+                                st.monitors
+                                    .iter()
+                                    .find(|m| {
+                                        cx >= m.rect.left
+                                            && cx < m.rect.right
+                                            && cy >= m.rect.top
+                                            && cy < m.rect.bottom
+                                    })
+                                    .or_else(|| st.monitors.iter().find(|m| m.is_primary))
+                                    .or_else(|| st.monitors.first())
+                                    .map(|m| m.rect)
+                            })
+                            .unwrap_or(RECT {
+                                left: 0,
+                                top: 0,
+                                right: 1920,
+                                bottom: 1080,
+                            })
+                    });
+
+                    // Anchor to whichever horizontal/vertical edge the widget is closest to
+                    // so it expands inward toward the center of the screen
+                    let dist_left = (cx - mon_rect.left).abs();
+                    let dist_right = (mon_rect.right - cx).abs();
+                    let dist_top = (cy - mon_rect.top).abs();
+                    let dist_bottom = (mon_rect.bottom - cy).abs();
+
+                    let raw_x = if dist_right < dist_left {
+                        cur.right - new_w
+                    } else {
+                        cur.left
+                    };
+                    let raw_y = if dist_bottom < dist_top {
+                        cur.bottom - new_h
+                    } else {
+                        cur.top
+                    };
+
+                    let max_x = (mon_rect.right - new_w).max(mon_rect.left);
+                    let max_y = (mon_rect.bottom - new_h).max(mon_rect.top);
+                    let new_x = raw_x.clamp(mon_rect.left, max_x);
+                    let new_y = raw_y.clamp(mon_rect.top, max_y);
+
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        new_x,
+                        new_y,
+                        new_w,
+                        new_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    capture_frame(hwnd);
+                }
+            } else {
+                let mut new_opacity = None;
+                STATE.with(|s| {
+                    if let Some(state) = s.borrow_mut().as_mut() {
+                        let step: i16 = if delta > 0 { 13 } else { -13 };
+                        let next = (state.opacity as i16 + step).clamp(50, 255) as u8;
+                        state.opacity = next;
+                        new_opacity = Some(next);
+                    }
+                });
+                if let Some(val) = new_opacity {
+                    set_window_opacity(hwnd, val);
+                }
             }
             LRESULT(0)
         }
@@ -619,6 +827,7 @@ fn main() {
         let class_name = w!("MonitorMiniWidgetClass");
 
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance,
             hIcon: load_app_icon(),
